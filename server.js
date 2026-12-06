@@ -1,165 +1,127 @@
+require('dotenv').config();
 const express = require('express');
+const cors = require('cors');
+const path = require('path');
 const { Pool } = require('pg');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
-
+app.use(cors());
 app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public'))); // веб-интерфейс
 
-// Журналирование: время, метод и адрес каждого запроса
-app.use((req, res, next) => {
-  console.log(new Date().toISOString(), req.method, req.url);
-  next();
-});
-
-// Строка подключения берётся только из переменной окружения
+// Подключение к облачной БД Neon (строка в переменной DATABASE_URL)
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false }
 });
 
-// Проверка входных данных для POST и PUT: type и price обязательны
-function validateRoom(body) {
-  const { type, price, capacity } = body || {};
-  if (!type || price === undefined || price === null || price === '') {
-    return 'type и price обязательны';
-  }
-  if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) {
-    return 'price должен быть положительным числом';
-  }
-  if (capacity !== undefined && (!Number.isInteger(capacity) || capacity < 1)) {
-    return 'capacity должен быть целым числом от 1';
-  }
+// Логирование запросов
+app.use((req, res, next) => {
+  console.log(`${new Date().toISOString()} ${req.method} ${req.url}`);
+  next();
+});
+
+// Проверка данных комнаты. Возвращает текст ошибки или null
+function validate(b) {
+  if (!b.number || String(b.number).trim() === '') return 'number обязателен';
+  if (!b.type || String(b.type).trim() === '') return 'type обязателен';
+  if (!Number.isInteger(Number(b.price)) || Number(b.price) <= 0) return 'price должен быть целым числом > 0';
+  if (!Number.isInteger(Number(b.capacity)) || Number(b.capacity) <= 0) return 'capacity должен быть целым числом > 0';
   return null;
 }
 
-const isId = (v) => /^\d+$/.test(v);
+// Создать таблицу и 5 записей при старте
+async function initDb() {
+  await pool.query(`CREATE TABLE IF NOT EXISTS rooms (
+    id SERIAL PRIMARY KEY,
+    number VARCHAR(10) NOT NULL UNIQUE,
+    type VARCHAR(30) NOT NULL,
+    price INTEGER NOT NULL CHECK (price > 0),
+    capacity INTEGER NOT NULL CHECK (capacity > 0),
+    is_booked BOOLEAN NOT NULL DEFAULT FALSE)`);
+  await pool.query(`INSERT INTO rooms (number,type,price,capacity) VALUES
+    ('101','Стандарт',15000,2),('102','Стандарт',15000,2),
+    ('201','Комфорт',25000,3),('202','Люкс',40000,4),
+    ('301','Президентский',90000,6) ON CONFLICT (number) DO NOTHING`);
+}
 
-app.get('/', (req, res) => {
-  res.send('Cloud project is running');
-});
-
-app.get('/info', (req, res) => {
-  res.json({ status: 'ok', variant: process.env.STUDENT_VARIANT || 'not-set' });
-});
-
-// Health-check: сервис жив
-app.get('/health', (req, res) => {
-  res.status(200).json({ status: 'ok', time: new Date().toISOString() });
-});
-
-// Health-check БД
+// ---- Мониторинг ----
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
 app.get('/health/db', async (req, res) => {
-  try {
-    await pool.query('SELECT 1');
-    res.status(200).json({ status: 'ok', database: 'connected' });
-  } catch (err) {
-    console.error('Health DB error:', err.message);
-    res.status(503).json({ status: 'degraded', database: 'unavailable' });
-  }
+  try { await pool.query('SELECT 1'); res.json({ status: 'ok', db: 'connected' }); }
+  catch (e) { res.status(503).json({ status: 'error', db: 'unavailable' }); }
 });
 
-// GET /api/rooms — все номера
+// ---- CRUD /api/rooms ----
+// READ: все
 app.get('/api/rooms', async (req, res) => {
   try {
     const r = await pool.query('SELECT * FROM rooms ORDER BY id');
-    res.status(200).json(r.rows);
-  } catch (err) {
-    console.error('DB error (GET /api/rooms):', err.message);
-    res.status(500).json({ error: 'Internal server error' });
-  }
+    res.json(r.rows);
+  } catch (e) { console.error(e.message); res.status(500).json({ error: 'Ошибка сервера' }); }
 });
 
-// GET /api/rooms/:id — один номер
+// READ: одна
 app.get('/api/rooms/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'id должен быть числом' });
   try {
-    if (!isId(req.params.id)) {
-      return res.status(400).json({ error: 'id должен быть числом' });
-    }
-    const r = await pool.query('SELECT * FROM rooms WHERE id=$1', [req.params.id]);
-    if (r.rows.length === 0) {
-      return res.status(404).json({ error: 'Not found' });
-    }
-    res.status(200).json(r.rows[0]);
-  } catch (err) {
-    console.error('DB error (GET /api/rooms/:id):', err.message);
-    res.status(500).json({ error: 'Internal server error' });
-  }
+    const r = await pool.query('SELECT * FROM rooms WHERE id=$1', [id]);
+    if (!r.rows.length) return res.status(404).json({ error: 'Комната не найдена' });
+    res.json(r.rows[0]);
+  } catch (e) { console.error(e.message); res.status(500).json({ error: 'Ошибка сервера' }); }
 });
 
-// POST /api/rooms — создать номер
+// CREATE
 app.post('/api/rooms', async (req, res) => {
+  const err = validate(req.body);
+  if (err) return res.status(400).json({ error: err });
+  const { number, type, price, capacity } = req.body;
   try {
-    const problem = validateRoom(req.body);
-    if (problem) {
-      return res.status(400).json({ error: problem });
-    }
-    const { type, price, capacity = 1 } = req.body;
     const r = await pool.query(
-      'INSERT INTO rooms(type, price, capacity) VALUES($1, $2, $3) RETURNING *',
-      [type, price, capacity]
-    );
+      'INSERT INTO rooms (number,type,price,capacity) VALUES ($1,$2,$3,$4) RETURNING *',
+      [String(number).trim(), String(type).trim(), Number(price), Number(capacity)]);
     res.status(201).json(r.rows[0]);
-  } catch (err) {
-    console.error('DB error (POST /api/rooms):', err.message);
-    res.status(500).json({ error: 'Internal server error' });
+  } catch (e) {
+    if (e.code === '23505') return res.status(400).json({ error: 'Комната с таким номером уже есть' });
+    console.error(e.message); res.status(500).json({ error: 'Ошибка сервера' });
   }
 });
 
-// PUT /api/rooms/:id — изменить номер
+// UPDATE
 app.put('/api/rooms/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'id должен быть числом' });
+  const err = validate(req.body);
+  if (err) return res.status(400).json({ error: err });
+  const { number, type, price, capacity, is_booked } = req.body;
   try {
-    if (!isId(req.params.id)) {
-      return res.status(400).json({ error: 'id должен быть числом' });
-    }
-    const problem = validateRoom(req.body);
-    if (problem) {
-      return res.status(400).json({ error: problem });
-    }
-    const { type, price, capacity = 1 } = req.body;
     const r = await pool.query(
-      'UPDATE rooms SET type=$1, price=$2, capacity=$3 WHERE id=$4 RETURNING *',
-      [type, price, capacity, req.params.id]
-    );
-    if (r.rows.length === 0) {
-      return res.status(404).json({ error: 'Not found' });
-    }
-    res.status(200).json(r.rows[0]);
-  } catch (err) {
-    console.error('DB error (PUT /api/rooms/:id):', err.message);
-    res.status(500).json({ error: 'Internal server error' });
+      `UPDATE rooms SET number=$1,type=$2,price=$3,capacity=$4,is_booked=$5 WHERE id=$6 RETURNING *`,
+      [String(number).trim(), String(type).trim(), Number(price), Number(capacity), !!is_booked, id]);
+    if (!r.rows.length) return res.status(404).json({ error: 'Комната не найдена' });
+    res.json(r.rows[0]);
+  } catch (e) {
+    if (e.code === '23505') return res.status(400).json({ error: 'Комната с таким номером уже есть' });
+    console.error(e.message); res.status(500).json({ error: 'Ошибка сервера' });
   }
 });
 
-// DELETE /api/rooms/:id — удалить номер
+// DELETE
 app.delete('/api/rooms/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'id должен быть числом' });
   try {
-    if (!isId(req.params.id)) {
-      return res.status(400).json({ error: 'id должен быть числом' });
-    }
-    const r = await pool.query('DELETE FROM rooms WHERE id=$1 RETURNING *', [req.params.id]);
-    if (r.rows.length === 0) {
-      return res.status(404).json({ error: 'Not found' });
-    }
-    res.status(200).json({ deleted: r.rows[0] });
-  } catch (err) {
-    console.error('DB error (DELETE /api/rooms/:id):', err.message);
-    res.status(500).json({ error: 'Internal server error' });
-  }
+    const r = await pool.query('DELETE FROM rooms WHERE id=$1 RETURNING id', [id]);
+    if (!r.rows.length) return res.status(404).json({ error: 'Комната не найдена' });
+    res.json({ message: 'Удалено', id });
+  } catch (e) { console.error(e.message); res.status(500).json({ error: 'Ошибка сервера' }); }
 });
 
-// Неизвестный адрес — 404
-app.use((req, res) => {
-  res.status(404).json({ error: 'Not found' });
-});
+// Неизвестный маршрут API
+app.use('/api', (req, res) => res.status(404).json({ error: 'Маршрут не найден' }));
 
-// Общий обработчик ошибок: клиенту не отправляем stack trace
-app.use((err, req, res, next) => {
-  console.error('Unhandled error:', err.message);
-  if (err.type === 'entity.parse.failed') {
-    return res.status(400).json({ error: 'Некорректный JSON' });
-  }
-  res.status(500).json({ error: 'Internal server error' });
-});
-
-app.listen(PORT, () => console.log(`Server started on ${PORT}`));
+const PORT = process.env.PORT || 3000;
+initDb()
+  .catch(e => console.error('Ошибка инициализации БД:', e.message))
+  .finally(() => app.listen(PORT, () => console.log('Сервер запущен на порту ' + PORT)));
